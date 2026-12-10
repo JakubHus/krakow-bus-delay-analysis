@@ -1,0 +1,15 @@
+data/
+gtfs/
+reports/figures/
+
+*.parquet
+*.duckdb
+
+.venv/
+.idea/
+.ipynb_checkpoints/
+__pycache__/
+*.pyc
+
+*.log
+.env
