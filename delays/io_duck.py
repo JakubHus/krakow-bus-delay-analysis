@@ -60,7 +60,11 @@ def dataset_glob(base_dir: str | Path, dataset: str) -> str:
 
 
 def open_dataset(
-    con: duckdb.DuckDBPyConnection, base_dir: str | Path, dataset: str, view: str | None = None
+    con: duckdb.DuckDBPyConnection,
+    base_dir: str | Path,
+    dataset: str,
+    view: str | None = None,
+    union_by_name: bool = False,
 ) -> str:
     """
     Tworzy w połączeniu widok obejmujący cały wskazany zbiór danych.
@@ -74,14 +78,14 @@ def open_dataset(
     view = view or dataset
     pattern = dataset_glob(base_dir, dataset)
     pattern_sql = pattern.replace("'", "''")
+    unia = ",\n            union_by_name = true" if union_by_name else ""
     con.execute(f"""
         CREATE OR REPLACE VIEW {view} AS
         SELECT *
         FROM read_parquet(
             '{pattern_sql}',
             hive_partitioning = true,
-            filename = true,
-            union_by_name = true
+            filename = true{unia},
         )
     """)
     return view
