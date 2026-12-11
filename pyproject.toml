@@ -23,6 +23,7 @@ include = ["delays*"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+extend-exclude = ["notebooks"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP"]
