@@ -1,0 +1,87 @@
+"""
+Agregacja opóźnień do siatki H3.
+
+Opóźnienia są przypisane do przystanków, których jest tylko kilka tysięcy, więc
+komórkę H3 wyznaczono dla każdego przystanku, a potem pogrupowano po komórkach tylko
+wiarygodne opóźnienia. Dla każdej komórki policzono medianę opóźnienia i liczbę
+obserwacji, a także współrzędne środka do narysowania mapy.
+
+Wiarygodne opóźnienia tzn.: najbliższa pozycja nie dalej niż max_dist_m od
+przystanku, a samo opóźnienie w rozsądnym zakresie (domyślnie od -30 min do +2h),
+żeby odciąć błędne dopasowania.
+"""
+
+from pathlib import Path
+
+import duckdb
+import h3
+import pandas as pd
+
+
+def aggregate_to_grid(
+    con: duckdb.DuckDBPyConnection,
+    delays_dir: str | Path,
+    resolution: int = 9,
+    max_dist_m: float = 150,
+    delay_min: int = -1800,
+    delay_max: int = 7200,
+) -> pd.DataFrame:
+    """
+    Grupuje wiarygodne opóźnienia po komórkach H3.
+
+    :return: DataFrame z kolumnami h3_cell, median_delay_s, mean_delay_s,
+             n_obs, n_stops, center_lat, center_lon
+    """
+    glob = (Path(delays_dir) / "delays" / "**" / "*.parquet").as_posix().replace("'", "''")
+    con.execute(f"""
+        CREATE OR REPLACE VIEW d AS
+        SELECT * FROM read_parquet('{glob}', hive_partitioning = true)
+    """)
+
+    stops = con.execute("SELECT DISTINCT stop_id, stop_lat, stop_lon FROM d").df()
+    stops["h3_cell"] = [
+        h3.latlng_to_cell(la, lo, resolution)
+        for la, lo in zip(stops["stop_lat"], stops["stop_lon"], strict=False)
+    ]
+    con.register("stop_cell", stops[["stop_id", "h3_cell"]])
+
+    agg = con.execute(f"""
+        SELECT sc.h3_cell,
+               median(d.delay_s)         AS median_delay_s,
+               avg(d.delay_s)            AS mean_delay_s,
+               count(*)                  AS n_obs,
+               count(DISTINCT d.stop_id) AS n_stops
+        FROM d
+        JOIN stop_cell sc USING (stop_id)
+        WHERE d.min_dist_m <= {max_dist_m}
+          AND d.delay_s BETWEEN {delay_min} AND {delay_max}
+        GROUP BY sc.h3_cell
+    """).df()
+    con.unregister("stop_cell")
+
+    centers = agg["h3_cell"].map(h3.cell_to_latlng)
+    agg["center_lat"] = [c[0] for c in centers]
+    agg["center_lon"] = [c[1] for c in centers]
+    return agg
+
+
+if __name__ == "__main__":
+    import argparse
+
+    from delays.io_duck import connect
+
+    ap = argparse.ArgumentParser(description="Agregacja opóźnień do siatki H3")
+    ap.add_argument("--delays", required=True, help="katalog z opóźnieniami")
+    ap.add_argument("--out", required=True, help="wynikowy plik parquet")
+    ap.add_argument("--resolution", type=int, default=9)
+    ap.add_argument("--max-dist", type=float, default=150)
+    ap.add_argument("--threads", type=int, default=10)
+    ap.add_argument("--memory-limit", default="16GB")
+    args = ap.parse_args()
+
+    con = connect(threads=args.threads, memory_limit=args.memory_limit)
+    grid = aggregate_to_grid(con, args.delays, resolution=args.resolution, max_dist_m=args.max_dist)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    grid.to_parquet(out, index=False)
+    print(f"Siatka H3: {len(grid):,} komórek, zapisano do {out}")
