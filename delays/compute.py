@@ -1,0 +1,99 @@
+"""
+Liczenie opóźnień na przystankach.
+
+Dla każdego rozkładowego przystanku kursu szukano wśród pozycji tego kursu tej
+najbliższej przystankowi. Czas tej pozycji to faktyczny moment przejazdu obok
+przystanku, a opóźnienie to różnica między nim a czasem rozkładowym. Dodatnie
+oznacza spóźnienie, ujemne przyjazd przed czasem.
+
+Zapisano też odległość najbliższej pozycji od przystanku. Dzięki temu
+później odrzucono przystanki, których autobus realnie nie minął blisko.
+
+Odległość policzono przybliżeniem równoprostokątnym, bo do wyboru najbliższej pozycji
+wystarczy porównanie względne, a dokładność na poziomie metrów jest tu bez znaczenia.
+"""
+
+from pathlib import Path
+
+import duckdb
+
+from delays.io_duck import open_dataset
+
+
+def _dist2_sql() -> str:
+    """Kwadrat odległości pozycji od przystanku, przybliżenie równoprostokątne."""
+    return (
+        "pow((p.latitude - s.stop_lat) * 111320, 2) + "
+        "pow((p.longitude - s.stop_lon) * 111320 * cos(radians(s.stop_lat)), 2)"
+    )
+
+
+def compute_delays(
+    con: duckdb.DuckDBPyConnection,
+    clean_dir: str | Path,
+    schedule_dir: str | Path,
+    out_dir: str | Path,
+) -> int:
+    """
+    Liczy opóźnienie dla każdego rozkładowego przystanku i zapisuje wynik
+    partycjonowany po dacie.
+
+    :return: liczba wierszy (przystanków) z policzonym opóźnieniem
+    """
+    open_dataset(con, clean_dir, "vehicle_positions")
+    sched_path = Path(schedule_dir) / "schedule" / "**" / "*.parquet"
+    sched_glob = sched_path.as_posix().replace("'", "''")
+    con.execute(f"""
+        CREATE OR REPLACE VIEW schedule AS
+        SELECT * FROM read_parquet('{sched_glob}', hive_partitioning = true)
+    """)
+
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    out_sql = (out_root / "delays").as_posix().replace("'", "''")
+    dist2 = _dist2_sql()
+    con.execute(f"""
+        COPY (
+            SELECT *, actual_utc - sched_arrival_utc AS delay_s
+            FROM (
+                SELECT s.date, s.trip_id, s.stop_id, s.stop_sequence,
+                       s.stop_lat, s.stop_lon, s.sched_arrival_utc,
+                       arg_min(p.vehicle_timestamp, {dist2}) AS actual_utc,
+                       sqrt(min({dist2})) AS min_dist_m
+                FROM schedule s
+                JOIN vehicle_positions p USING (date, trip_id)
+                GROUP BY s.date, s.trip_id, s.stop_id, s.stop_sequence,
+                         s.stop_lat, s.stop_lon, s.sched_arrival_utc
+            )
+        )
+        TO '{out_sql}'
+        (FORMAT parquet, PARTITION_BY (date), OVERWRITE_OR_IGNORE true, COMPRESSION zstd)
+    """)
+    glob_sql = (out_root / "delays" / "**" / "*.parquet").as_posix().replace("'", "''")
+    return con.execute(
+        f"SELECT count(*) FROM read_parquet('{glob_sql}', hive_partitioning = true)"
+    ).fetchone()[0]
+
+
+if __name__ == "__main__":
+    import argparse
+
+    from delays.io_duck import connect
+
+    ap = argparse.ArgumentParser(description="Liczenie opóźnień na przystankach")
+    ap.add_argument("--clean", required=True, help="katalog danych oczyszczonych")
+    ap.add_argument("--schedule", required=True, help="katalog z rozkładem")
+    ap.add_argument("--out", required=True, help="katalog docelowy na opóźnienia")
+    ap.add_argument("--threads", type=int, default=10)
+    ap.add_argument("--memory-limit", default="16GB")
+    ap.add_argument("--temp-dir", default=None)
+    args = ap.parse_args()
+
+    con = connect(
+        threads=args.threads,
+        memory_limit=args.memory_limit,
+        temp_directory=args.temp_dir,
+        preserve_insertion_order=False,
+    )
+    n = compute_delays(con, args.clean, args.schedule, args.out)
+    print(f"Policzono opóźnienia dla {n:,} przystanków w {args.out}")
