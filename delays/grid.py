@@ -9,6 +9,10 @@ obserwacji, a także współrzędne środka do narysowania mapy.
 Wiarygodne opóźnienia tzn.: najbliższa pozycja nie dalej niż max_dist_m od
 przystanku, a samo opóźnienie w rozsądnym zakresie (domyślnie od -30 min do +2h),
 żeby odciąć błędne dopasowania.
+
+Pierwszy przystanek kursu mierzy przyjazd na pętlę, więc domyślnie jest
+pomijany. Dla przyrostu pomijany jest też drugi przystanek, bo jego przyrost to głównie
+czas postoju na pętli.
 """
 
 from pathlib import Path
@@ -28,11 +32,13 @@ def aggregate_to_grid(
     max_dist_m: float = 150,
     delay_min: int = -1800,
     delay_max: int = 7200,
+    skip_origin: bool = True,
 ) -> pd.DataFrame:
     """
     Grupuje wybraną miarę po komórkach H3.
 
     :param value_col: 'delay_s' (opóźnienie całkowite) lub 'delay_increment_s' (przyrost)
+    :param skip_origin: pomija przystanki początkowe kursu
     :return: DataFrame z kolumnami h3_cell, median_<value_col>, mean_<value_col>,
              n_obs, n_stops, center_lat, center_lon
     """
@@ -55,6 +61,9 @@ def aggregate_to_grid(
     extra = ""
     if value_col == "delay_increment_s":
         extra = f"AND d.prev_min_dist_m <= {max_dist_m} AND d.delay_increment_s IS NOT NULL"
+    if skip_origin:
+        min_order = 3 if value_col == "delay_increment_s" else 2
+        extra += f" AND d.stop_order >= {min_order}"
     med, mean = f"median_{value_col}", f"mean_{value_col}"
     agg = con.execute(f"""
         SELECT sc.h3_cell,
@@ -90,6 +99,9 @@ if __name__ == "__main__":
     ap.add_argument("--max-dist", type=float, default=150)
     ap.add_argument("--threads", type=int, default=10)
     ap.add_argument("--memory-limit", default="16GB")
+    ap.add_argument(
+        "--keep-origin", action="store_true", help="nie pomijaj przystanków początkowych"
+    )
     args = ap.parse_args()
 
     con = connect(threads=args.threads, memory_limit=args.memory_limit)
@@ -99,6 +111,7 @@ if __name__ == "__main__":
         value_col=args.value_col,
         resolution=args.resolution,
         max_dist_m=args.max_dist,
+        skip_origin=not args.keep_origin,
     )
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
