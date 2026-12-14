@@ -1,16 +1,23 @@
 """
 Liczenie opóźnień na przystankach.
 
-Dla każdego rozkładowego przystanku kursu szukano wśród pozycji tego kursu tej
-najbliższej przystankowi. Czas tej pozycji to faktyczny moment przejazdu obok
-przystanku, a opóźnienie to różnica między nim a czasem rozkładowym. Dodatnie
-oznacza spóźnienie, ujemne przyjazd przed czasem.
+Dla każdego rozkładowego przystanku kursu szukamy wśród pozycji tego kursu tej
+najbliższej przystankowi. Bierzemy pod uwagę tylko pozycje, w których autobus
+jedzie do tego przystanku lub właśnie go minął (numer przystanku z GPS równy
+numerowi przystanku albo o jeden większy). Dzięki temu przy pętlach i zawracaniu
+nie pomylimy dwóch przejazdów przez to samo miejsce. Czas wybranej pozycji to
+faktyczny moment przejazdu obok przystanku, a opóźnienie to różnica między nim
+a czasem rozkładowym. Dodatnie oznacza spóźnienie, ujemne przyjazd przed czasem.
 
 Zapisano też odległość najbliższej pozycji od przystanku. Dzięki temu
 później odrzucono przystanki, których autobus realnie nie minął blisko.
 
 Odległość policzono przybliżeniem równoprostokątnym, bo do wyboru najbliższej pozycji
 wystarczy porównanie względne, a dokładność na poziomie metrów jest tu bez znaczenia.
+
+Kolumny stop_order i trip_n_stops mówią, którym z kolei przystankiem kursu jest wiersz
+i ile przystanków ma kurs. Pierwszy i ostatni przystanek leżą zwykle na pętlach, gdzie
+autobus stoi, więc moment przyjazdu na nich jest nieokreślony.
 """
 
 from pathlib import Path
@@ -56,7 +63,10 @@ def compute_delays(
         COPY (
             SELECT *,
                    delay_s - lag(delay_s) OVER w AS delay_increment_s,
-                   lag(min_dist_m) OVER w        AS prev_min_dist_m
+                   actual_utc - lag(actual_utc) OVER w AS actual_gap_s,
+                   lag(min_dist_m) OVER w        AS prev_min_dist_m,
+                   row_number() OVER w           AS stop_order,
+                   count(*) OVER (PARTITION BY date, trip_id) AS trip_n_stops
             FROM (
                 SELECT *, actual_utc - sched_arrival_utc AS delay_s
                 FROM (
@@ -65,7 +75,9 @@ def compute_delays(
                            arg_min(p.vehicle_timestamp, {dist2}) AS actual_utc,
                            sqrt(min({dist2})) AS min_dist_m
                     FROM schedule s
-                    JOIN vehicle_positions p USING (date, trip_id)
+                    JOIN vehicle_positions p ON p.date = s.date
+                    AND p.trip_id = s.trip_id
+                    AND p.current_stop_sequence BETWEEN s.stop_sequence AND s.stop_sequence + 1
                     GROUP BY s.date, s.trip_id, s.stop_id, s.stop_sequence,
                              s.stop_lat, s.stop_lon, s.sched_arrival_utc
                 )
