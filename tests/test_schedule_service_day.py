@@ -36,7 +36,7 @@ def _stop_times(trip_id: str, times: list[str]) -> pd.DataFrame:
 
 def test_daytime_trip_uses_same_day():
     observed = pd.DataFrame(
-        {"date": [date(2026, 11, 14)], "trip_id": ["V"], "t0": [_epoch("2026-11-14 07:01")]}
+        {"date": [date(2026, 11, 14)], "trip_id": ["V"], "t_mid": [_epoch("2026-11-14 07:01")]}
     )
     out = _run(observed, _stop_times("V", ["08:00:00", "08:02:00"]))
     assert out["sched_arrival_utc"].tolist() == [
@@ -51,7 +51,7 @@ def test_trip_after_midnight_split_over_two_dates_uses_previous_service_day():
         {
             "date": [date(2026, 11, 14), date(2026, 11, 15)],
             "trip_id": ["T", "T"],
-            "t0": [_epoch("2026-11-14 23:31"), _epoch("2026-11-15 00:05")],
+            "t_mid": [_epoch("2026-11-14 23:31"), _epoch("2026-11-15 00:05")],
         }
     )
     out = _run(observed, _stop_times("T", ["24:30:00", "25:10:00"]))
@@ -64,7 +64,7 @@ def test_trip_after_midnight_split_over_two_dates_uses_previous_service_day():
 def test_trip_listed_on_next_service_day_uses_next_day():
     # kurs dnia 15.11 o 0:20 czasu polskiego, a pozycje w partycji 14.11 (23:20 UTC)
     observed = pd.DataFrame(
-        {"date": [date(2026, 11, 14)], "trip_id": ["U"], "t0": [_epoch("2026-11-14 23:21")]}
+        {"date": [date(2026, 11, 14)], "trip_id": ["U"], "t_mid": [_epoch("2026-11-14 23:21")]}
     )
     out = _run(observed, _stop_times("U", ["00:20:00", "00:25:00"]))
     assert out["sched_arrival_utc"].tolist() == [

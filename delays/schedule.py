@@ -10,7 +10,8 @@ Godziny w GTFS liczone są od dnia usługi i mogą przekraczać 24:00.
 Kurs nocny może więc trafić do dwóch dat partycji pozycji GPS.
 Dlatego dla każdej pary data i kurs wybierany jest dzień usługi
 spośród dnia poprzedniego, tego samego i następnego. Wybrany jest ten,
-dla którego rozkładowy początek kursu leży najbliżej pierwszej pozycji GPS.
+dla którego rozkładowy środek kursu leży najbliżej mediany czasu pozycji GPS.
+Mediana, a nie minimum, bo pojedyncze zawieszone odczyty mają czas sprzed doby.
 """
 
 import zipfile
@@ -73,8 +74,8 @@ def _insert_schedule_sql(date_list: str, tz: str) -> str:
     """
     Zapytanie dopisujące rozkład dla podanych dat z jednej wersji GTFS.
 
-    Wymaga tabel observed (date, trip_id, t0), gtfs_stop_times i gtfs_stops.
-    Kolumna t0 to czas pierwszej pozycji GPS kursu w danej dacie partycji.
+    Wymaga tabel observed (date, trip_id, t_mid), gtfs_stop_times i gtfs_stops.
+    Kolumna t_mid to mediana czasu pozycji GPS kursu w danej dacie partycji.
     """
     secs = _gtfs_secs_sql("arrival_time")
     candidate = "o.date + c.offset_days"
@@ -85,8 +86,8 @@ def _insert_schedule_sql(date_list: str, tz: str) -> str:
             FROM gtfs_stop_times
             WHERE arrival_time IS NOT NULL
         ),
-        trip_start AS (
-            SELECT trip_id, min(secs) AS start_secs
+        trip_mid AS (
+            SELECT trip_id, (min(secs) + max(secs)) / 2 AS mid_secs
             FROM st
             GROUP BY trip_id
         ),
@@ -96,10 +97,10 @@ def _insert_schedule_sql(date_list: str, tz: str) -> str:
                 o.trip_id,
                 arg_min(
                     {candidate},
-                    abs(o.t0 - ({_day_start_utc_sql(candidate, tz)} + ts.start_secs))
+                    abs(o.t_mid - ({_day_start_utc_sql(candidate, tz)} + tm.mid_secs))
                 ) AS service_date
             FROM observed o
-            JOIN trip_start ts USING (trip_id)
+            JOIN trip_mid tm USING (trip_id)
             CROSS JOIN (VALUES (-1), (0), (1)) AS c(offset_days)
             WHERE o.date IN ({date_list})
             GROUP BY o.date, o.trip_id
@@ -133,7 +134,7 @@ def build_schedule(
 
     con.execute("""
         CREATE OR REPLACE TEMP TABLE observed AS
-        SELECT date, trip_id, min(vehicle_timestamp) AS t0
+        SELECT date, trip_id, median(vehicle_timestamp) AS t_mid
         FROM vehicle_positions
         GROUP BY date, trip_id
     """)
