@@ -15,8 +15,9 @@ później odrzucono przystanki, których autobus realnie nie minął blisko.
 Odległość policzono przybliżeniem równoprostokątnym, bo do wyboru najbliższej pozycji
 wystarczy porównanie względne, a dokładność na poziomie metrów jest tu bez znaczenia.
 
-Kolumna stop_order to numer przystanku w kursie. Pierwszy przystanek mierzy przyjazd na pętlę,
-więc jego opóźnienie i przyrost do drugiego przystanku nie opisują ruchu.
+Kolumny stop_order i trip_n_stops mówią, którym z kolei przystankiem kursu jest wiersz
+i ile przystanków ma kurs. Pierwszy i ostatni przystanek leżą zwykle na pętlach, gdzie
+autobus stoi, więc moment przyjazdu na nich jest nieokreślony.
 """
 
 from pathlib import Path
@@ -64,7 +65,8 @@ def compute_delays(
                    delay_s - lag(delay_s) OVER w AS delay_increment_s,
                    actual_utc - lag(actual_utc) OVER w AS actual_gap_s,
                    lag(min_dist_m) OVER w        AS prev_min_dist_m,
-                   row_number() OVER w           AS stop_order
+                   row_number() OVER w           AS stop_order,
+                   count(*) OVER (PARTITION BY date, trip_id) AS trip_n_stops
             FROM (
                 SELECT *, actual_utc - sched_arrival_utc AS delay_s
                 FROM (

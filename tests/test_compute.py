@@ -156,12 +156,12 @@ def test_compute_delays_does_not_mix_up_two_passes_through_same_place(tmp_path):
 
     glob = str((tmp_path / "out" / "delays" / "**" / "*.parquet").as_posix())
     rows = con.execute(
-        f"SELECT stop_id, delay_s, delay_increment_s, actual_gap_s, stop_order "
+        f"SELECT stop_id, delay_s, delay_increment_s, actual_gap_s, stop_order, trip_n_stops "
         f"FROM read_parquet('{glob}', hive_partitioning = true) "
         f"ORDER BY stop_sequence"
     ).fetchall()
     assert rows == [
-        (100, 10, None, None, 1),
-        (200, 20, 10, 310, 2),
-        (300, 30, 10, 710, 3),
+        (100, 10, None, None, 1, 3),
+        (200, 20, 10, 310, 2, 3),
+        (300, 30, 10, 710, 3, 3),
     ]
