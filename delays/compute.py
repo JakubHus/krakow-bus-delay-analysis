@@ -54,17 +54,23 @@ def compute_delays(
     dist2 = _dist2_sql()
     con.execute(f"""
         COPY (
-            SELECT *, actual_utc - sched_arrival_utc AS delay_s
+            SELECT *,
+                   delay_s - lag(delay_s) OVER w AS delay_increment_s,
+                   lag(min_dist_m) OVER w        AS prev_min_dist_m
             FROM (
-                SELECT s.date, s.trip_id, s.stop_id, s.stop_sequence,
-                       s.stop_lat, s.stop_lon, s.sched_arrival_utc,
-                       arg_min(p.vehicle_timestamp, {dist2}) AS actual_utc,
-                       sqrt(min({dist2})) AS min_dist_m
-                FROM schedule s
-                JOIN vehicle_positions p USING (date, trip_id)
-                GROUP BY s.date, s.trip_id, s.stop_id, s.stop_sequence,
-                         s.stop_lat, s.stop_lon, s.sched_arrival_utc
+                SELECT *, actual_utc - sched_arrival_utc AS delay_s
+                FROM (
+                    SELECT s.date, s.trip_id, s.stop_id, s.stop_sequence,
+                           s.stop_lat, s.stop_lon, s.sched_arrival_utc,
+                           arg_min(p.vehicle_timestamp, {dist2}) AS actual_utc,
+                           sqrt(min({dist2})) AS min_dist_m
+                    FROM schedule s
+                    JOIN vehicle_positions p USING (date, trip_id)
+                    GROUP BY s.date, s.trip_id, s.stop_id, s.stop_sequence,
+                             s.stop_lat, s.stop_lon, s.sched_arrival_utc
+                )
             )
+            WINDOW w AS (PARTITION BY date, trip_id ORDER BY stop_sequence)
         )
         TO '{out_sql}'
         (FORMAT parquet, PARTITION_BY (date), OVERWRITE_OR_IGNORE true, COMPRESSION zstd)
