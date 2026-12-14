@@ -11,19 +11,45 @@ from delays.schedule import build_schedule
 def _write_clean(base, date, trip_id):
     p = base / "vehicle_positions" / f"date={date}" / "hour=07" / "feed=A"
     p.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame([dict(vehicle_id="v1", trip_id=trip_id, route_id="139", latitude=50.06,
-                       longitude=19.94, bearing=0.0, speed=5.0, current_stop_sequence=1,
-                       current_status=1.0, stop_id="x", vehicle_timestamp=1, observed_at=1)]
-                 ).to_parquet(p / "p.parquet", index=False)
+    pd.DataFrame(
+        [
+            dict(
+                vehicle_id="v1",
+                trip_id=trip_id,
+                route_id="139",
+                latitude=50.06,
+                longitude=19.94,
+                bearing=0.0,
+                speed=5.0,
+                current_stop_sequence=1,
+                current_status=1.0,
+                stop_id="x",
+                vehicle_timestamp=1,
+                observed_at=1,
+            )
+        ]
+    ).to_parquet(p / "p.parquet", index=False)
 
 
 def _write_static(static):
     static.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame([dict(first_seen_utc="2026-09-28T23:00:00+00:00", feed="A",
-                       hash="abc", filename="GTFS_KRK_A_abc.zip", size_bytes=1)]
-                 ).to_csv(static / "versions.csv", index=False)
-    stops = pd.DataFrame([dict(stop_id=100, stop_lat=50.061, stop_lon=19.941),
-                          dict(stop_id=200, stop_lat=50.071, stop_lon=19.951)])
+    pd.DataFrame(
+        [
+            dict(
+                first_seen_utc="2026-09-28T23:00:00+00:00",
+                feed="A",
+                hash="abc",
+                filename="GTFS_KRK_A_abc.zip",
+                size_bytes=1,
+            )
+        ]
+    ).to_csv(static / "versions.csv", index=False)
+    stops = pd.DataFrame(
+        [
+            dict(stop_id=100, stop_lat=50.061, stop_lon=19.941),
+            dict(stop_id=200, stop_lat=50.071, stop_lon=19.951),
+        ]
+    )
     stop_times = pd.DataFrame(
         [
             dict(trip_id="t1", stop_id=100, stop_sequence=1, arrival_time="08:00:00"),

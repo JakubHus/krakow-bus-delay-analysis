@@ -7,9 +7,20 @@ from delays.io_duck import connect, open_dataset
 
 
 def _r(vid, ts, lat, lon):
-    return dict(vehicle_id=vid, trip_id="t1", route_id="139", latitude=lat, longitude=lon,
-                bearing=0.0, speed=5.0, current_stop_sequence=3, current_status=1.0,
-                stop_id="s1", vehicle_timestamp=ts, observed_at=ts)
+    return dict(
+        vehicle_id=vid,
+        trip_id="t1",
+        route_id="139",
+        latitude=lat,
+        longitude=lon,
+        bearing=0.0,
+        speed=5.0,
+        current_stop_sequence=3,
+        current_status=1.0,
+        stop_id="s1",
+        vehicle_timestamp=ts,
+        observed_at=ts,
+    )
 
 
 def test_drops_teleports_and_out_of_region_points(tmp_path):
@@ -29,7 +40,10 @@ def test_drops_teleports_and_out_of_region_points(tmp_path):
     assert n == 3
 
     open_dataset(con, tmp_path / "clean", "vehicle_positions", view="c")
-    ts = [r[0] for r in con.execute(
-        "SELECT vehicle_timestamp FROM c ORDER BY vehicle_timestamp"
-    ).fetchall()]
-    assert ts == [1000, 1020, 1060]   # teleport i punkt poza regionem wycięte, reszta została
+    ts = [
+        r[0]
+        for r in con.execute(
+            "SELECT vehicle_timestamp FROM c ORDER BY vehicle_timestamp"
+        ).fetchall()
+    ]
+    assert ts == [1000, 1020, 1060]  # teleport i punkt poza regionem wycięte, reszta została
