@@ -1,78 +1,73 @@
-"""Testy budowania rozkładu. Dobór wersji po dacie i czas przyjazdu w UTC."""
+from datetime import UTC, date, datetime
 
-import zipfile
-
+import duckdb
 import pandas as pd
 
-from delays.io_duck import connect
-from delays.schedule import build_schedule
+from delays.schedule import _create_schedule_table, _insert_schedule_sql
 
 
-def _write_clean(base, date, trip_id):
-    p = base / "vehicle_positions" / f"date={date}" / "hour=07" / "feed=A"
-    p.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(
-        [
-            dict(
-                vehicle_id="v1",
-                trip_id=trip_id,
-                route_id="139",
-                latitude=50.06,
-                longitude=19.94,
-                bearing=0.0,
-                speed=5.0,
-                current_stop_sequence=1,
-                current_status=1.0,
-                stop_id="x",
-                vehicle_timestamp=1,
-                observed_at=1,
-            )
-        ]
-    ).to_parquet(p / "p.parquet", index=False)
+def _epoch(text: str) -> int:
+    return int(datetime.fromisoformat(text).replace(tzinfo=UTC).timestamp())
 
 
-def _write_static(static):
-    static.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(
-        [
-            dict(
-                first_seen_utc="2026-09-28T23:00:00+00:00",
-                feed="A",
-                hash="abc",
-                filename="GTFS_KRK_A_abc.zip",
-                size_bytes=1,
-            )
-        ]
-    ).to_csv(static / "versions.csv", index=False)
-    stops = pd.DataFrame(
-        [
-            dict(stop_id=100, stop_lat=50.061, stop_lon=19.941),
-            dict(stop_id=200, stop_lat=50.071, stop_lon=19.951),
-        ]
+def _run(observed: pd.DataFrame, stop_times: pd.DataFrame) -> pd.DataFrame:
+    con = duckdb.connect()
+    con.execute("LOAD icu;")
+    stops = pd.DataFrame({"stop_id": [1, 2], "stop_lat": [50.0, 50.01], "stop_lon": [19.9, 19.9]})
+    con.register("observed", observed)
+    con.register("gtfs_stop_times", stop_times)
+    con.register("gtfs_stops", stops)
+    _create_schedule_table(con)
+    dates = ", ".join(f"DATE '{d}'" for d in observed["date"].unique())
+    con.execute(_insert_schedule_sql(dates, "Europe/Warsaw"))
+    return con.execute("SELECT * FROM schedule ORDER BY date, trip_id, stop_sequence").df()
+
+
+def _stop_times(trip_id: str, times: list[str]) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "trip_id": [trip_id] * len(times),
+            "stop_id": list(range(1, len(times) + 1)),
+            "stop_sequence": list(range(1, len(times) + 1)),
+            "arrival_time": times,
+        }
     )
-    stop_times = pd.DataFrame(
-        [
-            dict(trip_id="t1", stop_id=100, stop_sequence=1, arrival_time="08:00:00"),
-            dict(trip_id="t1", stop_id=200, stop_sequence=2, arrival_time="08:05:00"),
-        ]
+
+
+def test_daytime_trip_uses_same_day():
+    observed = pd.DataFrame(
+        {"date": [date(2026, 11, 14)], "trip_id": ["V"], "t0": [_epoch("2026-11-14 07:01")]}
     )
-    with zipfile.ZipFile(static / "GTFS_KRK_A_abc.zip", "w") as z:
-        z.writestr("stops.txt", stops.to_csv(index=False))
-        z.writestr("stop_times.txt", stop_times.to_csv(index=False))
+    out = _run(observed, _stop_times("V", ["08:00:00", "08:02:00"]))
+    assert out["sched_arrival_utc"].tolist() == [
+        _epoch("2026-11-14 07:00"),
+        _epoch("2026-11-14 07:02"),
+    ]
 
 
-def test_build_schedule_computes_utc_arrival_times(tmp_path):
-    _write_clean(tmp_path / "clean", "2026-10-01", "t1")
-    _write_static(tmp_path / "static")
+def test_trip_after_midnight_split_over_two_dates_uses_previous_service_day():
+    # kurs dnia 14.11 z godzinami 24:30 i 25:10, czyli 15.11 o 0:30 i 1:10 czasu polskiego
+    observed = pd.DataFrame(
+        {
+            "date": [date(2026, 11, 14), date(2026, 11, 15)],
+            "trip_id": ["T", "T"],
+            "t0": [_epoch("2026-11-14 23:31"), _epoch("2026-11-15 00:05")],
+        }
+    )
+    out = _run(observed, _stop_times("T", ["24:30:00", "25:10:00"]))
+    expected = [_epoch("2026-11-14 23:30"), _epoch("2026-11-15 00:10")]
+    for d in (date(2026, 11, 14), date(2026, 11, 15)):
+        got = out[out["date"] == pd.Timestamp(d)]["sched_arrival_utc"].tolist()
+        assert got == expected
 
-    con = connect(threads=2)
-    n = build_schedule(con, tmp_path / "clean", tmp_path / "static", tmp_path / "out")
-    assert n == 2
 
-    glob = str((tmp_path / "out" / "schedule" / "**" / "*.parquet").as_posix())
-    rows = con.execute(
-        f"SELECT stop_sequence, sched_arrival_utc "
-        f"FROM read_parquet('{glob}', hive_partitioning = true) "
-        f"ORDER BY stop_sequence"
-    ).fetchall()
-    assert rows == [(1, 1790834400), (2, 1790834700)]
+def test_trip_listed_on_next_service_day_uses_next_day():
+    # kurs dnia 15.11 o 0:20 czasu polskiego, a pozycje w partycji 14.11 (23:20 UTC)
+    observed = pd.DataFrame(
+        {"date": [date(2026, 11, 14)], "trip_id": ["U"], "t0": [_epoch("2026-11-14 23:21")]}
+    )
+    out = _run(observed, _stop_times("U", ["00:20:00", "00:25:00"]))
+    assert out["sched_arrival_utc"].tolist() == [
+        _epoch("2026-11-14 23:20"),
+        _epoch("2026-11-14 23:25"),
+    ]
