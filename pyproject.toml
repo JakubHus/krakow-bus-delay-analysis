@@ -16,7 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
-notebooks = ["jupyter", "matplotlib>=3.9"]
+notebooks = ["jupyter", "matplotlib>=3.9", "folium>=0.17", "contextily>=1.5", "pyproj>=3.6"]
 
 [tool.setuptools.packages.find]
 include = ["delays*"]
