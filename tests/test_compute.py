@@ -78,8 +78,8 @@ def test_compute_delays_uses_nearest_position(tmp_path):
 
     glob = str((tmp_path / "out" / "delays" / "**" / "*.parquet").as_posix())
     rows = con.execute(
-        f"SELECT stop_id, delay_s FROM read_parquet('{glob}', hive_partitioning = true) "
+        f"SELECT stop_id, delay_s, delay_increment_s "
+        f"FROM read_parquet('{glob}', hive_partitioning = true) "
         f"ORDER BY stop_id"
     ).fetchall()
-    # przystanek 100: 1010-1000=+10; przystanek 200: 1320-1300=+20
-    assert rows == [(100, 10), (200, 20)]
+    assert rows == [(100, 10, None), (200, 20, 10)]
