@@ -5,6 +5,13 @@ Dla każdego dnia dobrano właściwą wersję rozkładu na podstawie prefiksu tr
 z datą tygodnia rozkładowego. Z niej brane są przystanki danego kursu
 wraz z rozkładowymi godzinami przyjazdu. Zamieniono je na pełne
 znaczniki czasu w UTC, żeby można je było porównać z czasem pozycji autobusu.
+
+Godziny w GTFS liczone są od dnia usługi i mogą przekraczać 24:00.
+Kurs nocny może więc trafić do dwóch dat partycji pozycji GPS.
+Dlatego dla każdej pary data i kurs wybierany jest dzień usługi
+spośród dnia poprzedniego, tego samego i następnego. Wybrany jest ten,
+dla którego rozkładowy środek kursu leży najbliżej mediany czasu pozycji GPS.
+Mediana, a nie minimum, bo pojedyncze zawieszone odczyty mają czas sprzed doby.
 """
 
 import zipfile
@@ -34,17 +41,78 @@ def _version_for_dates(static_dir: str | Path, feed: str, dates: list) -> dict:
     return mapa
 
 
-def _arrival_utc_sql(tz: str) -> str:
-    """Wyrażenie SQL: rozkładowy czas przyjazdu (HH:MM:SS) jako epoch UTC."""
-    secs = (
-        "CAST(split_part(st.arrival_time, ':', 1) AS BIGINT) * 3600 + "
-        "CAST(split_part(st.arrival_time, ':', 2) AS BIGINT) * 60 + "
-        "CAST(split_part(st.arrival_time, ':', 3) AS BIGINT)"
-    )
+def _gtfs_secs_sql(col: str) -> str:
+    """Wyrażenie SQL: czas GTFS (HH:MM:SS, także powyżej 24:00) jako liczba sekund."""
     return (
-        f"epoch((o.date + INTERVAL 12 HOUR) AT TIME ZONE '{tz}' - INTERVAL 12 HOUR "
-        f"+ (({secs}) * INTERVAL 1 SECOND))::BIGINT"
+        f"CAST(split_part({col}, ':', 1) AS BIGINT) * 3600 + "
+        f"CAST(split_part({col}, ':', 2) AS BIGINT) * 60 + "
+        f"CAST(split_part({col}, ':', 3) AS BIGINT)"
     )
+
+
+def _day_start_utc_sql(date_expr: str, tz: str) -> str:
+    """
+    Wyrażenie SQL: początek dnia usługi jako epoch UTC.
+
+    Zgodnie z GTFS jest to południe czasu lokalnego minus 12 godzin,
+    co daje poprawny wynik także w dni zmiany czasu.
+    """
+    return f"epoch(({date_expr} + INTERVAL 12 HOUR) AT TIME ZONE '{tz}' - INTERVAL 12 HOUR)::BIGINT"
+
+
+def _create_schedule_table(con: duckdb.DuckDBPyConnection) -> None:
+    """Tworzy pustą tymczasową tabelę rozkładu."""
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE schedule (
+            date DATE, trip_id VARCHAR, stop_id BIGINT, stop_sequence BIGINT,
+            stop_lat DOUBLE, stop_lon DOUBLE, sched_arrival_utc BIGINT
+        )
+    """)
+
+
+def _insert_schedule_sql(date_list: str, tz: str) -> str:
+    """
+    Zapytanie dopisujące rozkład dla podanych dat z jednej wersji GTFS.
+
+    Wymaga tabel observed (date, trip_id, t_mid), gtfs_stop_times i gtfs_stops.
+    Kolumna t_mid to mediana czasu pozycji GPS kursu w danej dacie partycji.
+    """
+    secs = _gtfs_secs_sql("arrival_time")
+    candidate = "o.date + c.offset_days"
+    return f"""
+        INSERT INTO schedule
+        WITH st AS (
+            SELECT trip_id, stop_id, stop_sequence, {secs} AS secs
+            FROM gtfs_stop_times
+            WHERE arrival_time IS NOT NULL
+        ),
+        trip_mid AS (
+            SELECT trip_id, (min(secs) + max(secs)) / 2 AS mid_secs
+            FROM st
+            GROUP BY trip_id
+        ),
+        service AS (
+            SELECT
+                o.date,
+                o.trip_id,
+                arg_min(
+                    {candidate},
+                    abs(o.t_mid - ({_day_start_utc_sql(candidate, tz)} + tm.mid_secs))
+                ) AS service_date
+            FROM observed o
+            JOIN trip_mid tm USING (trip_id)
+            CROSS JOIN (VALUES (-1), (0), (1)) AS c(offset_days)
+            WHERE o.date IN ({date_list})
+            GROUP BY o.date, o.trip_id
+        )
+        SELECT
+            sv.date, sv.trip_id, st.stop_id, st.stop_sequence,
+            s.stop_lat, s.stop_lon,
+            {_day_start_utc_sql("sv.service_date", tz)} + st.secs AS sched_arrival_utc
+        FROM service sv
+        JOIN st USING (trip_id)
+        JOIN gtfs_stops s USING (stop_id)
+    """
 
 
 def build_schedule(
@@ -66,24 +134,20 @@ def build_schedule(
 
     con.execute("""
         CREATE OR REPLACE TEMP TABLE observed AS
-        SELECT DISTINCT date, trip_id FROM vehicle_positions
+        SELECT date, trip_id, median(vehicle_timestamp) AS t_mid
+        FROM vehicle_positions
+        GROUP BY date, trip_id
     """)
     date_rows = con.execute("SELECT DISTINCT date FROM observed ORDER BY date").fetchall()
     dates = [r[0] for r in date_rows]
     vmap = _version_for_dates(static_dir, feed, dates)
 
-    con.execute("""
-        CREATE OR REPLACE TEMP TABLE schedule (
-            date DATE, trip_id VARCHAR, stop_id BIGINT, stop_sequence BIGINT,
-            stop_lat DOUBLE, stop_lon DOUBLE, sched_arrival_utc BIGINT
-        )
-    """)
+    _create_schedule_table(con)
 
     by_version = defaultdict(list)
     for d, filename in vmap.items():
         by_version[filename].append(d)
 
-    arrival_utc = _arrival_utc_sql(tz)
     for filename, ds in by_version.items():
         with zipfile.ZipFile(Path(static_dir) / filename) as z:
             stops = pd.read_csv(z.open("stops.txt"), usecols=["stop_id", "stop_lat", "stop_lon"])
@@ -94,16 +158,7 @@ def build_schedule(
         con.register("gtfs_stops", stops)
         con.register("gtfs_stop_times", stop_times)
         date_list = ", ".join(f"DATE '{d}'" for d in ds)
-        con.execute(f"""
-            INSERT INTO schedule
-            SELECT o.date, o.trip_id, st.stop_id, st.stop_sequence,
-                   s.stop_lat, s.stop_lon, {arrival_utc} AS sched_arrival_utc
-            FROM observed o
-            JOIN gtfs_stop_times st USING (trip_id)
-            JOIN gtfs_stops s USING (stop_id)
-            WHERE o.date IN ({date_list})
-              AND st.arrival_time IS NOT NULL
-        """)
+        con.execute(_insert_schedule_sql(date_list, tz))
         con.unregister("gtfs_stops")
         con.unregister("gtfs_stop_times")
 

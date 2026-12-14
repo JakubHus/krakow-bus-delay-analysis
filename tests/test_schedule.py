@@ -24,8 +24,8 @@ def _write_clean(base, date, trip_id):
                 current_stop_sequence=1,
                 current_status=1.0,
                 stop_id="x",
-                vehicle_timestamp=1,
-                observed_at=1,
+                vehicle_timestamp=1790834400,
+                observed_at=1790834400,
             )
         ]
     ).to_parquet(p / "p.parquet", index=False)
@@ -68,6 +68,44 @@ def test_build_schedule_computes_utc_arrival_times(tmp_path):
     con = connect(threads=2)
     n = build_schedule(con, tmp_path / "clean", tmp_path / "static", tmp_path / "out")
     assert n == 2
+
+    glob = str((tmp_path / "out" / "schedule" / "**" / "*.parquet").as_posix())
+    rows = con.execute(
+        f"SELECT stop_sequence, sched_arrival_utc "
+        f"FROM read_parquet('{glob}', hive_partitioning = true) "
+        f"ORDER BY stop_sequence"
+    ).fetchall()
+    assert rows == [(1, 1790834400), (2, 1790834700)]
+
+
+def test_build_schedule_ignores_stale_gps_timestamp(tmp_path):
+    p = tmp_path / "clean" / "vehicle_positions" / "date=2026-10-01" / "hour=06" / "feed=A"
+    p.mkdir(parents=True)
+    # pierwszy odczyt ma zawieszony czas sprzed doby, pozostałe są poprawne
+    timestamps = [1790834400 - 86400, 1790834400, 1790834460, 1790834520]
+    pd.DataFrame(
+        [
+            dict(
+                vehicle_id="v1",
+                trip_id="t1",
+                route_id="139",
+                latitude=50.06,
+                longitude=19.94,
+                bearing=0.0,
+                speed=5.0,
+                current_stop_sequence=1,
+                current_status=1.0,
+                stop_id="x",
+                vehicle_timestamp=ts,
+                observed_at=ts,
+            )
+            for ts in timestamps
+        ]
+    ).to_parquet(p / "p.parquet", index=False)
+    _write_static(tmp_path / "static")
+
+    con = connect(threads=2)
+    build_schedule(con, tmp_path / "clean", tmp_path / "static", tmp_path / "out")
 
     glob = str((tmp_path / "out" / "schedule" / "**" / "*.parquet").as_posix())
     rows = con.execute(

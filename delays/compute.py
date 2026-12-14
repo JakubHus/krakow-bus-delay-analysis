@@ -9,6 +9,12 @@ nie pomylimy dwóch przejazdów przez to samo miejsce. Czas wybranej pozycji to
 faktyczny moment przejazdu obok przystanku, a opóźnienie to różnica między nim
 a czasem rozkładowym. Dodatnie oznacza spóźnienie, ujemne przyjazd przed czasem.
 
+Rozkład jest dobowy, więc błędnie wybrany dzień usługi przesuwa opóźnienie
+o całą dobę. Dlatego różnicę sprowadzamy do przedziału od minus 12 do plus 12 godzin,
+a czas rozkładowy przesuwamy o tyle samo dób. Kolumna day_shift mówi, o ile dób
+poprawiono rozkład (zwykle 0). Dopasowanie pozycji nie zależy od czasu rozkładowego,
+więc ta poprawka nie zmienia wyboru pozycji.
+
 Zapisano też odległość najbliższej pozycji od przystanku. Dzięki temu
 później odrzucono przystanki, których autobus realnie nie minął blisko.
 
@@ -25,6 +31,8 @@ from pathlib import Path
 import duckdb
 
 from delays.io_duck import open_dataset
+
+DAY_S = 86400
 
 
 def _dist2_sql() -> str:
@@ -68,18 +76,25 @@ def compute_delays(
                    row_number() OVER w           AS stop_order,
                    count(*) OVER (PARTITION BY date, trip_id) AS trip_n_stops
             FROM (
-                SELECT *, actual_utc - sched_arrival_utc AS delay_s
+                SELECT * REPLACE (sched_arrival_utc + day_shift * {DAY_S} AS sched_arrival_utc),
+                       actual_utc - sched_arrival_utc - day_shift * {DAY_S} AS delay_s
                 FROM (
-                    SELECT s.date, s.trip_id, s.stop_id, s.stop_sequence,
-                           s.stop_lat, s.stop_lon, s.sched_arrival_utc,
-                           arg_min(p.vehicle_timestamp, {dist2}) AS actual_utc,
-                           sqrt(min({dist2})) AS min_dist_m
-                    FROM schedule s
-                    JOIN vehicle_positions p ON p.date = s.date
-                    AND p.trip_id = s.trip_id
-                    AND p.current_stop_sequence BETWEEN s.stop_sequence AND s.stop_sequence + 1
-                    GROUP BY s.date, s.trip_id, s.stop_id, s.stop_sequence,
-                             s.stop_lat, s.stop_lon, s.sched_arrival_utc
+                    SELECT *,
+                           CAST(round((actual_utc - sched_arrival_utc) / {DAY_S}.0) AS BIGINT)
+                               AS day_shift
+                    FROM (
+                        SELECT s.date, s.trip_id, s.stop_id, s.stop_sequence,
+                               s.stop_lat, s.stop_lon, s.sched_arrival_utc,
+                               arg_min(p.vehicle_timestamp, {dist2}) AS actual_utc,
+                               sqrt(min({dist2})) AS min_dist_m
+                        FROM schedule s
+                        JOIN vehicle_positions p ON p.date = s.date
+                        AND p.trip_id = s.trip_id
+                        AND p.current_stop_sequence BETWEEN s.stop_sequence
+                            AND s.stop_sequence + 1
+                        GROUP BY s.date, s.trip_id, s.stop_id, s.stop_sequence,
+                                 s.stop_lat, s.stop_lon, s.sched_arrival_utc
+                    )
                 )
             )
             WINDOW w AS (PARTITION BY date, trip_id ORDER BY stop_sequence)
