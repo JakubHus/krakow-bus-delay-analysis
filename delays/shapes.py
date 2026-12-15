@@ -15,7 +15,9 @@ Paczki GTFS przetwarzane są od najnowszej według versions.csv, więc odcinek d
 kształt z najnowszej wersji, w której występuje.
 
 Kolumna snap_dist_m to większa z odległości obu przystanków od trasy.
-Duża wartość oznacza, że kształt może być niepewny.
+Odcinek dostaje kształt tylko wtedy, gdy oba przystanki leżą blisko trasy (max_snap_m).
+W przeciwnym razie szukany jest w innych wzorcach i wersjach. Odcinek bez kształtu
+rysuje się na mapie jako prostą linię.
 """
 
 import math
@@ -61,7 +63,9 @@ def _project_stops(line: LineString, points: list[Point]) -> list[tuple[float, f
     return out
 
 
-def _version_segments(zf: zipfile.ZipFile, done: set, simplify_m: float) -> list[dict]:
+def _version_segments(
+    zf: zipfile.ZipFile, done: set, simplify_m: float, max_snap_m: float
+) -> list[dict]:
     """Kształty odcinków z jednej paczki GTFS, z pominięciem odcinków już znanych."""
     stops = pd.read_csv(zf.open("stops.txt"), usecols=["stop_id", "stop_lat", "stop_lon"])
     trips = pd.read_csv(zf.open("trips.txt"), usecols=["trip_id", "shape_id"])
@@ -101,7 +105,7 @@ def _version_segments(zf: zipfile.ZipFile, done: set, simplify_m: float) -> list
         for i, (a, b) in enumerate(pairs):
             key = (int(a), int(b))
             (pa, da), (pb, db) = proj[i], proj[i + 1]
-            if key in done or pb <= pa:
+            if key in done or pb <= pa or max(da, db) > max_snap_m:
                 continue
             geom = substring(line, pa, pb).simplify(simplify_m)
             latlon = [_to_latlon(x, y) for x, y in geom.coords]
@@ -121,7 +125,7 @@ def _version_segments(zf: zipfile.ZipFile, done: set, simplify_m: float) -> list
 
 
 def segment_shapes(
-    static_dir: str | Path, feed: str = "A", simplify_m: float = 2.0
+    static_dir: str | Path, feed: str = "A", simplify_m: float = 2.0, max_snap_m: float = 30.0
 ) -> pd.DataFrame:
     """Kształty i długości po trasie dla wszystkich odcinków ze wszystkich wersji GTFS."""
     ver = pd.read_csv(Path(static_dir) / "versions.csv")
@@ -133,7 +137,7 @@ def segment_shapes(
     rows = []
     for z in zips:
         with zipfile.ZipFile(z) as zf:
-            new = _version_segments(zf, done, simplify_m)
+            new = _version_segments(zf, done, simplify_m, max_snap_m)
         for r in new:
             r["gtfs_file"] = z.name
         rows += new

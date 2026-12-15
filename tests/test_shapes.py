@@ -76,3 +76,12 @@ def test_segment_on_out_and_back_route_uses_return_leg(tmp_path):
     # odcinek 2 -> 3 to droga powrotna bez ostatnich około 36 m
     assert out.loc[(2, 3), "route_dist_m"] == pytest.approx(716 - 36, rel=0.03)
     assert out.loc[(1, 2), "route_dist_m"] == pytest.approx(716, rel=0.02)
+
+
+def test_segment_without_route_nearby_gets_no_shape(tmp_path):
+    # przystanek 2 leży około 550 m od trasy
+    shape_pts = [(LAT0, LON0), (LAT0, LON0 + 0.01)]
+    stops = {1: (LAT0, LON0), 2: (LAT0 + 0.005, LON0 + 0.01)}
+    _write_gtfs(tmp_path, shape_pts, stops, [1, 2])
+    out = segment_shapes(tmp_path)
+    assert out.empty
