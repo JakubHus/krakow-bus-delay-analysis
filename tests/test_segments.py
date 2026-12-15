@@ -1,0 +1,128 @@
+"""Testy tabeli odcinków."""
+
+import zipfile
+
+import pandas as pd
+import pytest
+
+from delays.io_duck import connect
+from delays.segments import build_segments, load_stop_names
+
+TUE_0630_UTC = 1794292200  # wtorek 10.11.2026, 7:30 czasu polskiego
+
+
+def _trip(trip_id, start_utc, increments, seqs=None, dists=None):
+    """Kurs z przystankami co 120 s rozkładowo i podanymi przyrostami opóźnienia."""
+    k = len(increments)
+    seqs = seqs or list(range(1, k + 1))
+    dists = dists or [10.0] * k
+    rows, delay = [], 0
+    for i in range(k):
+        delay += increments[i]
+        rows.append(
+            dict(
+                trip_id=trip_id,
+                stop_id=seqs[i],
+                stop_sequence=seqs[i],
+                stop_lat=50.0 + 0.003 * seqs[i],
+                stop_lon=19.9,
+                actual_utc=start_utc + 120 * i + delay,
+                min_dist_m=dists[i],
+                delay_s=delay,
+                delay_increment_s=None if i == 0 else increments[i],
+                prev_min_dist_m=None if i == 0 else dists[i - 1],
+                stop_order=i + 1,
+                trip_n_stops=k,
+            )
+        )
+    return rows
+
+
+def _write_delays(base, day, rows):
+    p = base / "delays" / f"date={day}"
+    p.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_parquet(p / f"{len(list(p.iterdir()))}.parquet", index=False)
+
+
+def _write_static(static, names=None):
+    static.mkdir(parents=True, exist_ok=True)
+    names = names or {i: f"S{i}" for i in range(1, 6)}
+    stops = pd.DataFrame({"stop_id": list(names), "stop_name": list(names.values())})
+    with zipfile.ZipFile(static / "GTFS_KRK_A_abc.zip", "w") as z:
+        z.writestr("stops.txt", stops.to_csv(index=False))
+
+
+def _build(tmp_path):
+    _write_static(tmp_path / "static")
+    con = connect(threads=2)
+    out = tmp_path / "segments.parquet"
+    build_segments(con, tmp_path / "delays_root", tmp_path / "static", out)
+    return con.execute(f"SELECT * FROM read_parquet('{out.as_posix()}')").df()
+
+
+def test_segments_skip_terminals_and_non_adjacent_stops(tmp_path):
+    root = tmp_path / "delays_root"
+    _write_delays(root, "2026-11-10", _trip("a", TUE_0630_UTC, [0, 5, 10, 20, 40]))
+    # w kursie b brakuje przystanku 3, więc odcinek 2 -> 4 nie jest sąsiedni
+    _write_delays(root, "2026-11-10", _trip("b", TUE_0630_UTC, [0, 5, 10, 20], seqs=[1, 2, 4, 5]))
+    out = _build(tmp_path)
+    pairs = set(zip(out["prev_stop_id"], out["stop_id"], strict=False))
+    # odcinek 1 -> 2 to wyjazd z pętli, 4 -> 5 kończy kurs, 2 -> 4 nie jest sąsiedni
+    assert pairs == {(2, 3), (3, 4)}
+    row = out[(out["period"] == "all") & (out["stop_id"] == 3)].iloc[0]
+    assert row["prev_stop_name"] == "S2"
+    assert row["stop_name"] == "S3"
+    assert row["median_s"] == 10
+
+
+def test_segments_require_both_stops_close(tmp_path):
+    root = tmp_path / "delays_root"
+    dists = [10.0, 10.0, 300.0, 10.0, 10.0]
+    _write_delays(root, "2026-11-10", _trip("a", TUE_0630_UTC, [0, 5, 10, 20, 40], dists=dists))
+    out = _build(tmp_path)
+    # przystanek 3 jest za daleko, więc odpadają odcinki 2 -> 3 i 3 -> 4
+    assert out.empty
+
+
+@pytest.mark.parametrize(
+    ("day", "offset_h", "period"),
+    [
+        ("2026-11-10", 0, "am_peak"),
+        ("2026-11-10", 7, "pm_peak"),
+        ("2026-11-10", 15, "night"),
+        ("2026-11-10", 4, "offpeak"),
+        ("2026-11-14", 0, "weekend"),
+        ("2026-11-11", 0, "weekend"),
+    ],
+)
+def test_segments_assign_local_time_periods(tmp_path, day, offset_h, period):
+    start = TUE_0630_UTC + (pd.Timestamp(day) - pd.Timestamp("2026-11-10")).days * 86400
+    start += offset_h * 3600
+    _write_delays(tmp_path / "delays_root", day, _trip("a", start, [0, 5, 10, 20, 40]))
+    out = _build(tmp_path)
+    assert set(out["period"]) == {"all", period}
+
+
+def test_segments_median_confidence_interval(tmp_path):
+    rows = []
+    for i in range(1, 101):
+        rows += _trip(f"t{i}", TUE_0630_UTC + 60 * i, [0, 0, i, 0, 0])
+    _write_delays(tmp_path / "delays_root", "2026-11-10", rows)
+    out = _build(tmp_path)
+    row = out[(out["period"] == "all") & (out["stop_id"] == 3)].iloc[0]
+    assert row["n"] == 100
+    assert row["median_s"] == 50.5
+    # rangi 40 i 61 z wzoru n/2 -+ 0,98 * sqrt(n)
+    assert row["ci_low"] == 40
+    assert row["ci_high"] == 61
+    assert row["ci_low_bonf"] < row["ci_low"]
+
+
+def test_load_stop_names_rejects_conflicting_names(tmp_path):
+    static = tmp_path / "static"
+    _write_static(static, {1: "A"})
+    stops = pd.DataFrame({"stop_id": [1], "stop_name": ["B"]})
+    with zipfile.ZipFile(static / "GTFS_KRK_A_def.zip", "w") as z:
+        z.writestr("stops.txt", stops.to_csv(index=False))
+    with pytest.raises(ValueError):
+        load_stop_names(static)
