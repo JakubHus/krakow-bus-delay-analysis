@@ -12,6 +12,7 @@ dependencies = [
     "pandas>=2.2",
     "pyarrow>=18",
     "h3>=4",
+    "shapely>=2",
 ]
 
 [project.optional-dependencies]
