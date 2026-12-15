@@ -108,7 +108,7 @@ def _segments_sql(
                 stop_id,
                 coalesce(period, 'all') AS period,
                 count(*) AS n,
-                count(DISTINCT date) AS days,
+                count(DISTINCT local_ts::DATE) AS days,
                 median(delay_increment_s) AS median_s,
                 list_sort(list(delay_increment_s)) AS v,
                 median(actual_utc - prev_actual) AS actual_s,

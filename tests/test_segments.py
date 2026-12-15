@@ -126,3 +126,16 @@ def test_load_stop_names_rejects_conflicting_names(tmp_path):
         z.writestr("stops.txt", stops.to_csv(index=False))
     with pytest.raises(ValueError):
         load_stop_names(static)
+
+
+def test_segments_count_days_by_local_date(tmp_path):
+    root = tmp_path / "delays_root"
+    # sobota 14.11 o 0:30 czasu polskiego leży w partycji z datą UTC 13.11
+    sat_0030_local = TUE_0630_UTC + 3 * 86400 + 17 * 3600
+    sat_1100_local = TUE_0630_UTC + 4 * 86400 + 3 * 3600 + 30 * 60
+    _write_delays(root, "2026-11-13", _trip("a", sat_0030_local, [0, 5, 10, 20, 40]))
+    _write_delays(root, "2026-11-14", _trip("b", sat_1100_local, [0, 5, 10, 20, 40]))
+    out = _build(tmp_path)
+    row = out[(out["period"] == "weekend") & (out["stop_id"] == 3)].iloc[0]
+    assert row["n"] == 2
+    assert row["days"] == 1
