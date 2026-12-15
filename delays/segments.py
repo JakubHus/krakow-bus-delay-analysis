@@ -8,8 +8,9 @@ Wynik jest osobno dla pór dnia w dni robocze, dla weekendów i świąt
 oraz łącznie dla wszystkich przejazdów (pora all).
 
 Pora dnia wynika z czasu lokalnego przyjazdu na przystanek końcowy odcinka.
-Szczyt poranny to godziny 6 do 10, popołudniowy 14 do 18, noc 22 do 24,
-pozostałe godziny dni roboczych to offpeak.
+W dni robocze szczyt poranny to godziny 6 do 10, południe 10 do 14,
+szczyt popołudniowy 14 do 18, wieczór 18 do 22, a noc 22 do 6.
+Granice wyznaczono z profilu godzinowego całej sieci w dni robocze.
 
 Brane są tylko przystanki sąsiednie w rozkładzie, bez dwóch pierwszych
 i ostatniego przystanku kursu, bo na pętlach autobus stoi.
@@ -109,9 +110,10 @@ def _base_ctes_sql(
                     WHEN isodow(local_ts) >= 6
                       OR local_ts::DATE IN ({holiday_list}) THEN 'weekend'
                     WHEN hour(local_ts) BETWEEN 6 AND 9 THEN 'am_peak'
+                    WHEN hour(local_ts) BETWEEN 10 AND 13 THEN 'midday'
                     WHEN hour(local_ts) BETWEEN 14 AND 17 THEN 'pm_peak'
-                    WHEN hour(local_ts) >= 22 THEN 'night'
-                    ELSE 'offpeak'
+                    WHEN hour(local_ts) BETWEEN 18 AND 21 THEN 'evening'
+                    ELSE 'night'
                 END AS period
             FROM f
         )

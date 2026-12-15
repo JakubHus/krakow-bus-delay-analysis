@@ -88,9 +88,11 @@ def test_segments_require_both_stops_close(tmp_path):
     ("day", "offset_h", "period"),
     [
         ("2026-11-10", 0, "am_peak"),
+        ("2026-11-10", 4, "midday"),
         ("2026-11-10", 7, "pm_peak"),
+        ("2026-11-10", 12, "evening"),
         ("2026-11-10", 15, "night"),
-        ("2026-11-10", 4, "offpeak"),
+        ("2026-11-10", -3, "night"),
         ("2026-11-14", 0, "weekend"),
         ("2026-11-11", 0, "weekend"),
     ],
