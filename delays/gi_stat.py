@@ -22,6 +22,7 @@ mediana w porze dnia jest dodatnia.
 """
 
 import math
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +30,8 @@ import pandas as pd
 from esda.getisord import G_Local
 from libpysal.weights import DistanceBand
 from shapely import LineString
+
+warnings.filterwarnings("ignore", message="The weights matrix is not fully connected")
 
 LAT0 = 50.06
 M_PER_DEG_LAT = 110540.0
@@ -75,7 +78,7 @@ def segment_midpoints(segments: pd.DataFrame, shapes: pd.DataFrame | None) -> pd
     return out
 
 
-def local_gistar(
+def local_gi_stat(
     points: pd.DataFrame,
     value_col: str = "median_s",
     threshold_m: float = 1000,
@@ -126,16 +129,21 @@ def local_gistar(
     return out
 
 
-def gistar_by_period(
+def gi_stat_by_period(
     segments: pd.DataFrame,
     shapes: pd.DataFrame | None,
     thresholds: tuple = (500, 1000, 1500),
+    variants: tuple = ("seconds", "ranks"),
     min_n: int = 100,
     permutations: int = 999,
     alpha: float = 0.05,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Gi* dla każdej pory dnia i każdego promienia.
+    Gi* dla każdej pory dnia, każdego promienia i każdego wariantu wartości.
+
+    Wariant seconds to mediana przyrostu w sekundach (wynik główny).
+    Wariant ranks to ranga mediany w danej porze (analiza wrażliwości).
+    Ranga usuwa wpływ pojedynczych wartości skrajnych, na które Gi* jest wrażliwe.
 
     Zwraca wyniki dla odcinków oraz podsumowanie z liczbą odcinków, wysp
     i skupisk hot i cold.
@@ -143,21 +151,38 @@ def gistar_by_period(
     pts = segment_midpoints(segments[segments["n"] >= min_n], shapes)
     results, summary = [], []
     for period, part in pts.groupby("period"):
-        for t in thresholds:
-            r = local_gistar(part, threshold_m=t, permutations=permutations, alpha=alpha)
-            r["threshold_m"] = t
-            results.append(r)
-            summary.append(
-                dict(
-                    period=period,
+        part = part.reset_index(drop=True)
+        for variant in variants:
+            if variant == "seconds":
+                value = part["median_s"]
+            elif variant == "ranks":
+                value = part["median_s"].rank()
+            else:
+                raise ValueError(f"Nieznany wariant {variant}")
+            part_v = part.assign(gi_value=value.to_numpy())
+            for t in thresholds:
+                r = local_gi_stat(
+                    part_v,
+                    value_col="gi_value",
                     threshold_m=t,
-                    segments=len(part),
-                    islands=len(part) - len(r),
-                    hot=(r["cluster"] == "hot").sum(),
-                    cold=(r["cluster"] == "cold").sum(),
-                    median_neighbors=r["n_neighbors"].median(),
+                    permutations=permutations,
+                    alpha=alpha,
                 )
-            )
+                r["threshold_m"] = t
+                r["variant"] = variant
+                results.append(r)
+                summary.append(
+                    dict(
+                        period=period,
+                        variant=variant,
+                        threshold_m=t,
+                        segments=len(part),
+                        islands=len(part) - len(r),
+                        hot=(r["cluster"] == "hot").sum(),
+                        cold=(r["cluster"] == "cold").sum(),
+                        median_neighbors=r["n_neighbors"].median(),
+                    )
+                )
     return pd.concat(results, ignore_index=True), pd.DataFrame(summary)
 
 
@@ -172,12 +197,13 @@ if __name__ == "__main__":
 
     seg = pd.read_parquet(args.segments)
     shp = pd.read_parquet(args.shapes) if args.shapes else None
-    res, summ = gistar_by_period(seg, shp)
+    res, summ = gi_stat_by_period(seg, shp)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     keep_cols = [
         "prev_stop_id",
         "stop_id",
         "period",
+        "variant",
         "threshold_m",
         "median_s",
         "n",
