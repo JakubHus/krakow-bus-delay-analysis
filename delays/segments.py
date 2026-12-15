@@ -8,8 +8,9 @@ Wynik jest osobno dla pór dnia w dni robocze, dla weekendów i świąt
 oraz łącznie dla wszystkich przejazdów (pora all).
 
 Pora dnia wynika z czasu lokalnego przyjazdu na przystanek końcowy odcinka.
-Szczyt poranny to godziny 6 do 10, popołudniowy 14 do 18, noc 22 do 24,
-pozostałe godziny dni roboczych to offpeak.
+W dni robocze szczyt poranny to godziny 6 do 10, południe 10 do 14,
+szczyt popołudniowy 14 do 18, wieczór 18 do 22, a noc 22 do 6.
+Granice wyznaczono z profilu godzinowego całej sieci w dni robocze.
 
 Brane są tylko przystanki sąsiednie w rozkładzie, bez dwóch pierwszych
 i ostatniego przystanku kursu, bo na pętlach autobus stoi.
@@ -24,6 +25,10 @@ są opisowe. Pomagają ocenić nietypowe odcinki, ale nie służą do filtrowani
 dist_m to długość w linii prostej, a route_dist_m długość po trasie z modułu
 delays.shapes. Prędkości liczone są z długości po trasie, a gdy jej brak,
 z długości w linii prostej (wtedy są zaniżone).
+
+Funkcja build_hourly daje profil godzinowy z tymi samymi filtrami:
+medianę i kwartyle przyrostu w każdej godzinie doby, osobno dla dni roboczych
+i weekendów, dla każdego odcinka i dla całej sieci.
 """
 
 import zipfile
@@ -54,30 +59,21 @@ def load_stop_names(static_dir: str | Path, feed: str = "A") -> pd.DataFrame:
     return names.reset_index(drop=True)
 
 
-def _segments_sql(
+def _base_ctes_sql(
     delays_glob: str,
     tz: str,
     max_dist_m: float,
     delay_min: int,
     delay_max: int,
     holidays: tuple,
-    z_bonf: float,
-    shapes_path: str | None = None,
 ) -> str:
-    """Zapytanie tworzące tabelę odcinków. Wymaga zarejestrowanej tabeli stop_names."""
+    """
+    Wspólne części zapytań: przyrosty na odcinkach po filtrach, z czasem lokalnym,
+    typem dnia (weekday albo weekend) i porą dnia.
+    """
     holiday_list = ", ".join(f"DATE '{d}'" for d in holidays) or "NULL"
-    if shapes_path:
-        route_dist = "sh.route_dist_m"
-        shapes_join = (
-            f"LEFT JOIN read_parquet('{shapes_path}') sh "
-            "ON sh.prev_stop_id = h.prev_stop_id AND sh.stop_id = h.stop_id"
-        )
-    else:
-        route_dist = "CAST(NULL AS DOUBLE)"
-        shapes_join = ""
-    speed_dist = f"coalesce({route_dist}, h.dist_m)"
     return f"""
-        WITH d AS (
+        d AS (
             SELECT
                 *,
                 lag(stop_id) OVER w AS prev_stop_id,
@@ -108,13 +104,46 @@ def _segments_sql(
                 CASE
                     WHEN isodow(local_ts) >= 6
                       OR local_ts::DATE IN ({holiday_list}) THEN 'weekend'
+                    ELSE 'weekday'
+                END AS day_type,
+                CASE
+                    WHEN isodow(local_ts) >= 6
+                      OR local_ts::DATE IN ({holiday_list}) THEN 'weekend'
                     WHEN hour(local_ts) BETWEEN 6 AND 9 THEN 'am_peak'
+                    WHEN hour(local_ts) BETWEEN 10 AND 13 THEN 'midday'
                     WHEN hour(local_ts) BETWEEN 14 AND 17 THEN 'pm_peak'
-                    WHEN hour(local_ts) >= 22 THEN 'night'
-                    ELSE 'offpeak'
+                    WHEN hour(local_ts) BETWEEN 18 AND 21 THEN 'evening'
+                    ELSE 'night'
                 END AS period
             FROM f
-        ),
+        )
+    """
+
+
+def _segments_sql(
+    delays_glob: str,
+    tz: str,
+    max_dist_m: float,
+    delay_min: int,
+    delay_max: int,
+    holidays: tuple,
+    z_bonf: float,
+    shapes_path: str | None = None,
+) -> str:
+    """Zapytanie tworzące tabelę odcinków. Wymaga zarejestrowanej tabeli stop_names."""
+    base = _base_ctes_sql(delays_glob, tz, max_dist_m, delay_min, delay_max, holidays)
+    if shapes_path:
+        route_dist = "sh.route_dist_m"
+        shapes_join = (
+            f"LEFT JOIN read_parquet('{shapes_path}') sh "
+            "ON sh.prev_stop_id = h.prev_stop_id AND sh.stop_id = h.stop_id"
+        )
+    else:
+        route_dist = "CAST(NULL AS DOUBLE)"
+        shapes_join = ""
+    speed_dist = f"coalesce({route_dist}, h.dist_m)"
+    return f"""
+        WITH {base},
         g AS (
             SELECT
                 prev_stop_id,
@@ -209,6 +238,60 @@ def build_segments(
     return con.execute(f"SELECT count(*) FROM read_parquet('{out_sql}')").fetchone()[0]
 
 
+def _hourly_sql(base: str) -> str:
+    """
+    Zapytanie z profilem godzinowym. Wiersze dla odcinków (odcinek, typ dnia, godzina)
+    oraz dla całej sieci (typ dnia, godzina), w których prev_stop_id i stop_id są puste.
+    """
+    return f"""
+        WITH {base}
+        SELECT
+            prev_stop_id,
+            stop_id,
+            day_type,
+            hour(local_ts) AS hour,
+            count(*) AS n,
+            count(DISTINCT local_ts::DATE) AS days,
+            median(delay_increment_s) AS median_s,
+            quantile_cont(delay_increment_s, 0.25) AS q25_s,
+            quantile_cont(delay_increment_s, 0.75) AS q75_s
+        FROM p
+        GROUP BY GROUPING SETS (
+            (prev_stop_id, stop_id, day_type, hour(local_ts)),
+            (day_type, hour(local_ts))
+        )
+    """
+
+
+def build_hourly(
+    con: duckdb.DuckDBPyConnection,
+    delays_dir: str | Path,
+    out_path: str | Path,
+    tz: str = TZ,
+    max_dist_m: float = 150,
+    delay_min: int = -1800,
+    delay_max: int = 7200,
+    holidays: tuple = HOLIDAYS,
+) -> int:
+    """
+    Buduje profil godzinowy przyrostu opóźnienia i zapisuje go do jednego pliku Parquet.
+
+    Filtry są te same co w tabeli odcinków. Godzina to godzina czasu lokalnego
+    przyjazdu na przystanek końcowy odcinka. Typ dnia to weekday albo weekend
+    (weekend obejmuje też święta).
+
+    :return: liczba wierszy
+    """
+    con.execute("LOAD icu;")
+    delays_glob = (Path(delays_dir) / "**" / "*.parquet").as_posix().replace("'", "''")
+    base = _base_ctes_sql(delays_glob, tz, max_dist_m, delay_min, delay_max, holidays)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out_sql = out.as_posix().replace("'", "''")
+    con.execute(f"COPY ({_hourly_sql(base)}) TO '{out_sql}' (FORMAT parquet, COMPRESSION zstd)")
+    return con.execute(f"SELECT count(*) FROM read_parquet('{out_sql}')").fetchone()[0]
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -219,6 +302,7 @@ if __name__ == "__main__":
     ap.add_argument("--static", required=True, help="katalog z paczkami GTFS")
     ap.add_argument("--out", required=True, help="plik wynikowy Parquet")
     ap.add_argument("--shapes", default=None, help="plik z kształtami odcinków (opcjonalnie)")
+    ap.add_argument("--hourly-out", default=None, help="plik z profilem godzinowym (opcjonalnie)")
     ap.add_argument("--feed", default="A")
     ap.add_argument("--threads", type=int, default=10)
     ap.add_argument("--memory-limit", default="16GB")
@@ -233,3 +317,6 @@ if __name__ == "__main__":
     )
     n = build_segments(con, args.delays, args.static, args.out, args.feed, shapes_path=args.shapes)
     print(f"Zapisano {n:,} wierszy odcinków do {args.out}")
+    if args.hourly_out:
+        h = build_hourly(con, args.delays, args.hourly_out)
+        print(f"Zapisano {h:,} wierszy profilu godzinowego do {args.hourly_out}")
