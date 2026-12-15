@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 from delays.io_duck import connect
-from delays.segments import build_segments, load_stop_names
+from delays.segments import build_hourly, build_segments, load_stop_names
 
 TUE_0630_UTC = 1794292200  # wtorek 10.11.2026, 7:30 czasu polskiego
 
@@ -159,3 +159,28 @@ def test_segments_speed_uses_route_length_when_shapes_given(tmp_path):
     # odcinek 3 -> 4 nie ma kształtu, więc prędkość liczona jest w linii prostej
     assert pd.isna(out.loc[4, "route_dist_m"])
     assert out.loc[4, "actual_kmh"] == pytest.approx(3.6 * out.loc[4, "dist_m"] / 120, abs=0.1)
+
+
+def test_hourly_profile_splits_hours_and_day_types(tmp_path):
+    root = tmp_path / "delays_root"
+    # wtorek 7:30 i 15:30 czasu polskiego oraz sobota 7:30
+    _write_delays(root, "2026-11-10", _trip("a", TUE_0630_UTC, [0, 0, 10, 0, 0]))
+    _write_delays(root, "2026-11-10", _trip("b", TUE_0630_UTC + 8 * 3600, [0, 0, 60, 0, 0]))
+    _write_delays(root, "2026-11-14", _trip("c", TUE_0630_UTC + 4 * 86400, [0, 0, 30, 0, 0]))
+    con = connect(threads=2)
+    out_path = tmp_path / "hourly.parquet"
+    build_hourly(con, root, out_path)
+    out = con.execute(f"SELECT * FROM read_parquet('{out_path.as_posix()}')").df()
+
+    seg = out[(out["prev_stop_id"] == 2) & (out["stop_id"] == 3)]
+    got = {(r.day_type, r.hour): r.median_s for r in seg.itertuples()}
+    assert got == {("weekday", 7): 10, ("weekday", 15): 60, ("weekend", 7): 30}
+
+    network = out[out["prev_stop_id"].isna()]
+    assert set(zip(network["day_type"], network["hour"], strict=False)) == {
+        ("weekday", 7),
+        ("weekday", 15),
+        ("weekend", 7),
+    }
+    # w sieci są dwa odcinki (2 -> 3 i 3 -> 4) w każdej godzinie
+    assert network["n"].tolist() == [2, 2, 2]
