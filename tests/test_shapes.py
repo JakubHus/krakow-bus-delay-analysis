@@ -85,3 +85,13 @@ def test_segment_without_route_nearby_gets_no_shape(tmp_path):
     _write_gtfs(tmp_path, shape_pts, stops, [1, 2])
     out = segment_shapes(tmp_path)
     assert out.empty
+
+
+def test_long_segment_followed_by_short_one_gets_shape(tmp_path):
+    # prosta trasa około 6 km, odcinek 1 -> 2 ma około 5 km, a 2 -> 3 około 300 m
+    shape_pts = [(LAT0, LON0), (LAT0, LON0 + 0.084)]
+    stops = {1: (LAT0, LON0), 2: (LAT0, LON0 + 0.07), 3: (LAT0, LON0 + 0.0742)}
+    _write_gtfs(tmp_path, shape_pts, stops, [1, 2, 3])
+    out = segment_shapes(tmp_path).set_index(["prev_stop_id", "stop_id"])
+    assert out.loc[(1, 2), "route_dist_m"] == pytest.approx(5010, rel=0.01)
+    assert out.loc[(2, 3), "route_dist_m"] == pytest.approx(300, rel=0.02)

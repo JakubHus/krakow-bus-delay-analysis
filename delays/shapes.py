@@ -51,8 +51,8 @@ def _project_stops(line: LineString, points: list[Point]) -> list[tuple[float, f
     out = []
     pos = 0.0
     for i, p in enumerate(points):
-        nxt = points[i + 1] if i + 1 < len(points) else p
-        window = max(2000.0, 4 * p.distance(nxt))
+        prev = points[i - 1] if i > 0 else p
+        window = max(2000.0, 4 * p.distance(prev))
         part = substring(line, pos, min(line.length, pos + window))
         if part.length == 0:
             out.append((pos, p.distance(line.interpolate(pos))))
