@@ -19,9 +19,11 @@ Przedział ufności mediany liczony jest z kolejnych wartości posortowanych
 przyrostów, więc nie zakłada żadnego rozkładu. Kolumna ci_low_bonf to dolna
 granica z poprawką Bonferroniego na wielokrotne testowanie.
 
-Kolumny days, dist_m, actual_s, planned_s, actual_kmh i planned_kmh są opisowe.
-Pomagają ocenić nietypowe odcinki, ale nie służą do filtrowania.
-Odległość liczona jest w linii prostej, więc prędkości są zaniżone.
+Kolumny days, dist_m, route_dist_m, actual_s, planned_s, actual_kmh i planned_kmh
+są opisowe. Pomagają ocenić nietypowe odcinki, ale nie służą do filtrowania.
+dist_m to długość w linii prostej, a route_dist_m długość po trasie z modułu
+delays.shapes. Prędkości liczone są z długości po trasie, a gdy jej brak,
+z długości w linii prostej (wtedy są zaniżone).
 """
 
 import zipfile
@@ -60,9 +62,20 @@ def _segments_sql(
     delay_max: int,
     holidays: tuple,
     z_bonf: float,
+    shapes_path: str | None = None,
 ) -> str:
     """Zapytanie tworzące tabelę odcinków. Wymaga zarejestrowanej tabeli stop_names."""
     holiday_list = ", ".join(f"DATE '{d}'" for d in holidays) or "NULL"
+    if shapes_path:
+        route_dist = "sh.route_dist_m"
+        shapes_join = (
+            f"LEFT JOIN read_parquet('{shapes_path}') sh "
+            "ON sh.prev_stop_id = h.prev_stop_id AND sh.stop_id = h.stop_id"
+        )
+    else:
+        route_dist = "CAST(NULL AS DOUBLE)"
+        shapes_join = ""
+    speed_dist = f"coalesce({route_dist}, h.dist_m)"
     return f"""
         WITH d AS (
             SELECT
@@ -143,14 +156,16 @@ def _segments_sql(
             h.v[least(h.n, round(1 + h.n / 2 + 0.98 * sqrt(h.n))::INT)] AS ci_high,
             h.v[greatest(1, round(h.n / 2 - {z_bonf / 2} * sqrt(h.n))::INT)] AS ci_low_bonf,
             round(h.dist_m) AS dist_m,
+            round({route_dist}) AS route_dist_m,
             h.actual_s,
             h.planned_s,
-            round(3.6 * h.dist_m / nullif(h.actual_s, 0), 1) AS actual_kmh,
-            round(3.6 * h.dist_m / nullif(h.planned_s, 0), 1) AS planned_kmh,
+            round(3.6 * {speed_dist} / nullif(h.actual_s, 0), 1) AS actual_kmh,
+            round(3.6 * {speed_dist} / nullif(h.planned_s, 0), 1) AS planned_kmh,
             h.prev_lat, h.prev_lon, h.stop_lat, h.stop_lon
         FROM h
         LEFT JOIN stop_names np ON CAST(h.prev_stop_id AS VARCHAR) = np.stop_id
         LEFT JOIN stop_names ns ON CAST(h.stop_id AS VARCHAR) = ns.stop_id
+        {shapes_join}
     """
 
 
@@ -167,11 +182,13 @@ def build_segments(
     holidays: tuple = HOLIDAYS,
     n_tests: int = 3000,
     alpha: float = 0.05,
+    shapes_path: str | Path | None = None,
 ) -> int:
     """
     Buduje tabelę odcinków i zapisuje ją do jednego pliku Parquet.
 
     n_tests to liczba testów przyjęta w poprawce Bonferroniego.
+    shapes_path to plik z modułu delays.shapes. Bez niego route_dist_m jest pusta.
 
     :return: liczba wierszy (odcinek i pora dnia)
     """
@@ -179,7 +196,10 @@ def build_segments(
     con.register("stop_names", load_stop_names(static_dir, feed))
     z_bonf = NormalDist().inv_cdf(1 - alpha / (2 * n_tests))
     delays_glob = (Path(delays_dir) / "**" / "*.parquet").as_posix().replace("'", "''")
-    sql = _segments_sql(delays_glob, tz, max_dist_m, delay_min, delay_max, holidays, z_bonf)
+    shapes_sql = Path(shapes_path).as_posix().replace("'", "''") if shapes_path else None
+    sql = _segments_sql(
+        delays_glob, tz, max_dist_m, delay_min, delay_max, holidays, z_bonf, shapes_sql
+    )
 
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -198,6 +218,7 @@ if __name__ == "__main__":
     ap.add_argument("--delays", required=True, help="katalog z opóźnieniami")
     ap.add_argument("--static", required=True, help="katalog z paczkami GTFS")
     ap.add_argument("--out", required=True, help="plik wynikowy Parquet")
+    ap.add_argument("--shapes", default=None, help="plik z kształtami odcinków (opcjonalnie)")
     ap.add_argument("--feed", default="A")
     ap.add_argument("--threads", type=int, default=10)
     ap.add_argument("--memory-limit", default="16GB")
@@ -210,5 +231,5 @@ if __name__ == "__main__":
         temp_directory=args.temp_dir,
         preserve_insertion_order=False,
     )
-    n = build_segments(con, args.delays, args.static, args.out, args.feed)
+    n = build_segments(con, args.delays, args.static, args.out, args.feed, shapes_path=args.shapes)
     print(f"Zapisano {n:,} wierszy odcinków do {args.out}")

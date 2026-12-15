@@ -139,3 +139,23 @@ def test_segments_count_days_by_local_date(tmp_path):
     row = out[(out["period"] == "weekend") & (out["stop_id"] == 3)].iloc[0]
     assert row["n"] == 2
     assert row["days"] == 1
+
+
+def test_segments_speed_uses_route_length_when_shapes_given(tmp_path):
+    _write_delays(tmp_path / "delays_root", "2026-11-10", _trip("a", TUE_0630_UTC, [0, 0, 0, 0, 0]))
+    _write_static(tmp_path / "static")
+    shapes = tmp_path / "shapes.parquet"
+    pd.DataFrame({"prev_stop_id": [2], "stop_id": [3], "route_dist_m": [1000.0]}).to_parquet(
+        shapes, index=False
+    )
+    con = connect(threads=2)
+    out_path = tmp_path / "segments.parquet"
+    build_segments(con, tmp_path / "delays_root", tmp_path / "static", out_path, shapes_path=shapes)
+    out = con.execute(f"SELECT * FROM read_parquet('{out_path.as_posix()}')").df()
+    out = out[out["period"] == "all"].set_index("stop_id")
+    # odcinek 2 -> 3 ma długość po trasie 1000 m i czas 120 s, czyli 30 km/h
+    assert out.loc[3, "route_dist_m"] == 1000
+    assert out.loc[3, "actual_kmh"] == 30.0
+    # odcinek 3 -> 4 nie ma kształtu, więc prędkość liczona jest w linii prostej
+    assert pd.isna(out.loc[4, "route_dist_m"])
+    assert out.loc[4, "actual_kmh"] == pytest.approx(3.6 * out.loc[4, "dist_m"] / 120, abs=0.1)
