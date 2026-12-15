@@ -13,6 +13,8 @@ dependencies = [
     "pyarrow>=18",
     "h3>=4",
     "shapely>=2",
+    "esda>=2.5",
+    "libpysal>=4.10",
 ]
 
 [project.optional-dependencies]
